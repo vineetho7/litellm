@@ -174,6 +174,7 @@ from litellm.types.responses.main import (
     OutputText,
     OutputToolSearchCall,
     OutputToolSearchOutput,
+    build_web_search_call,
 )
 from litellm.types.utils import (
     ChatCompletionAnnotation,
@@ -811,6 +812,104 @@ def _is_unrun_hosted_search(input_item: Mapping[str, object]) -> bool:
 
 def _without_encrypted_content(input_item: Mapping[str, object]) -> Mapping[str, object]:
     return {key: value for key, value in input_item.items() if key != "encrypted_content"}
+
+
+def _search_query(item: Mapping[str, object]) -> str | None:
+    action: Final = as_str_mapping(item.get("action"))
+    query: Final = action.get("query") if action is not None else None
+    return query if isinstance(query, str) and query else None
+
+
+def _item_id(item: Mapping[str, object]) -> str | None:
+    item_id: Final = item.get("id")
+    return item_id if isinstance(item_id, str) else None
+
+
+def _is_finished_hosted_search(item: Mapping[str, object]) -> bool:
+    return item.get("type") == "web_search_call" and item.get("status") in ("completed", "failed")
+
+
+def _finished_search_queries(input_items: Sequence[Mapping[str, object]]) -> Mapping[str, str | None]:
+    finished_ids: Final = frozenset(
+        item_id for item in input_items if _is_finished_hosted_search(item) and (item_id := _item_id(item)) is not None
+    )
+    return MappingProxyType(
+        {
+            pending_id: _search_query(item)
+            for item in input_items
+            if _is_unrun_hosted_search(item)
+            and (pending_id := _item_id(item)) is not None
+            and pending_id in finished_ids
+        }
+        | {
+            finished_id: _search_query(item)
+            for item in input_items
+            if _is_finished_hosted_search(item) and _search_query(item) and (finished_id := _item_id(item)) is not None
+        }
+    )
+
+
+def _with_query(item: Mapping[str, object], query: str | None) -> Mapping[str, object]:
+    action: Final = as_str_mapping(item.get("action"))
+    if query is None or action is None or _search_query(item) is not None:
+        return item
+    queries: Final = action.get("queries")
+    return {**item, "action": {**action, "query": query, "queries": queries if queries else [query]}}
+
+
+def search_queries_in_request_input(request_input: object) -> Mapping[str, str]:
+    return MappingProxyType(
+        {
+            item_id.removeprefix("ws_"): query
+            for entry in parts_of(request_input)
+            if (item := as_str_mapping(entry)) is not None
+            and item.get("type") == "web_search_call"
+            and (item_id := _item_id(item)) is not None
+            and (query := _search_query(item)) is not None
+        }
+    )
+
+
+def web_search_call_entries(calls: object) -> tuple[object, ...]:
+    mapped: Final = as_str_mapping(calls)
+    return tuple(mapped.values()) if mapped is not None else parts_of(calls)
+
+
+def web_search_results_of(provider_fields: Mapping[str, object]) -> tuple[Mapping[str, object], ...]:
+    return tuple(
+        result
+        for entry in parts_of(provider_fields.get("web_search_results"))
+        if (result := as_str_mapping(entry)) is not None and result.get("type") == "web_search_tool_result"
+    )
+
+
+def requests_hosted_web_search(responses_api_request: Mapping[str, object] | None) -> bool:
+    return any(
+        tool.get("type") in RESPONSES_WEB_SEARCH_TOOL_TYPES
+        for entry in LiteLLMCompletionResponsesConfig.request_tools(responses_api_request) or ()
+        if (tool := as_str_mapping(entry)) is not None
+    )
+
+
+def _without_searches_completed_later(
+    input_items: Sequence[Mapping[str, object]],
+) -> tuple[Mapping[str, object], ...]:
+    finished: Final = _finished_search_queries(input_items)
+    return tuple(
+        _with_query(item, finished.get(item_id) if (item_id := _item_id(item)) is not None else None)
+        if _is_finished_hosted_search(item)
+        else item
+        for position, item in enumerate(input_items)
+        if not (
+            _is_unrun_hosted_search(item)
+            and any(
+                _is_finished_hosted_search(later)
+                and (current_id := _item_id(item)) is not None
+                and _item_id(later) == current_id
+                for later in input_items[position + 1 :]
+            )
+        )
+    )
 
 
 def _without_paused_turn_thinking(input_items: Sequence[Mapping[str, object]]) -> tuple[Mapping[str, object], ...]:
@@ -2183,7 +2282,7 @@ class LiteLLMCompletionResponsesConfig:
             messages.append(ChatCompletionUserMessage(role="user", content=input))
         elif isinstance(input, list):
             existing_tool_call_ids: Final[set[str]] = set()
-            for _input in _without_paused_turn_thinking(input):
+            for _input in _without_searches_completed_later(_without_paused_turn_thinking(input)):
                 chat_completion_messages = (
                     LiteLLMCompletionResponsesConfig._transform_responses_api_input_item_to_chat_completion_message(
                         input_item=_input,
@@ -4175,7 +4274,9 @@ class LiteLLMCompletionResponsesConfig:
             LiteLLMCompletionResponsesConfig._extract_reasoning_output_items(chat_completion_response, choices)
         )
         responses_output.extend(
-            LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(chat_completion_response, choices)
+            LiteLLMCompletionResponsesConfig._unclaimed_web_search_calls(
+                chat_completion_response, choices, responses_api_request, request_input
+            )
         )
         responses_output.extend(
             LiteLLMCompletionResponsesConfig._extract_message_output_items(chat_completion_response, choices)
@@ -4219,7 +4320,10 @@ class LiteLLMCompletionResponsesConfig:
 
     @staticmethod
     def _unclaimed_web_search_calls(
-        chat_completion_response: ModelResponse, choices: Sequence[Choices]
+        chat_completion_response: ModelResponse,
+        choices: Sequence[Choices],
+        responses_api_request: ResponsesAPIOptionalRequestParams | None = None,
+        request_input: object = None,
     ) -> tuple[ResponseFunctionWebSearch, ...]:
         claimed_call_ids: Final = frozenset(
             tool_call.id
@@ -4230,7 +4334,42 @@ class LiteLLMCompletionResponsesConfig:
         web_search_calls: Final = LiteLLMCompletionResponsesConfig._web_search_calls_by_call_id(
             chat_completion_response
         )
-        return tuple(call for call_id, call in web_search_calls.items() if call_id not in claimed_call_ids)
+        deferred: Final = LiteLLMCompletionResponsesConfig._deferred_web_search_calls(
+            chat_completion_response, frozenset(web_search_calls), responses_api_request, request_input
+        )
+        return (
+            *deferred,
+            *(call for call_id, call in web_search_calls.items() if call_id not in claimed_call_ids),
+        )
+
+    @staticmethod
+    def _deferred_web_search_calls(
+        chat_completion_response: ModelResponse,
+        known_call_ids: Container[str],
+        responses_api_request: ResponsesAPIOptionalRequestParams | None,
+        request_input: object,
+    ) -> tuple[ResponseFunctionWebSearch, ...]:
+        if not requests_hosted_web_search(responses_api_request):
+            return ()
+        queries: Final = search_queries_in_request_input(request_input)
+        provider_fields: Final = tuple(
+            fields
+            for choice in chat_completion_response.choices
+            if (fields := as_str_mapping(choice.message.provider_specific_fields)) is not None
+        )
+        results: Final = tuple(
+            result for result in chain.from_iterable(web_search_results_of(fields) for fields in provider_fields)
+        )
+        return tuple(
+            build_web_search_call(
+                tool_id=tool_use_id,
+                tool_input={"query": queries[tool_use_id]} if tool_use_id in queries else {},
+                result=result,
+                tool_name="web_search",
+            )
+            for result in results
+            if isinstance(tool_use_id := result.get("tool_use_id"), str) and tool_use_id not in known_call_ids
+        )
 
     @staticmethod
     def _server_tool_call_ids(choices: Sequence[Choices]) -> frozenset[str]:

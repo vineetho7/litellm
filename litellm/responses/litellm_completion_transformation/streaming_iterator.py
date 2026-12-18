@@ -5,11 +5,17 @@ from itertools import filterfalse
 from types import MappingProxyType
 from typing import Final, Protocol, cast
 
+from openai.types.responses import ResponseFunctionWebSearch
 from pydantic import TypeAdapter
 
 import litellm
 from litellm._logging import verbose_logger
-from litellm.litellm_core_utils.core_helpers import as_str_mapping, attribute_items, require_attributes
+from litellm.litellm_core_utils.core_helpers import (
+    as_str_mapping,
+    attribute_items,
+    attribute_or_none,
+    require_attributes,
+)
 from litellm.litellm_core_utils.hidden_params import (
     get_hidden_params,
     get_or_create_hidden_params,
@@ -55,6 +61,10 @@ from litellm.responses.litellm_completion_transformation.tool_search_results imp
 from litellm.responses.litellm_completion_transformation.transformation import (
     LiteLLMCompletionResponsesConfig,
     echoed_reasoning,
+    requests_hosted_web_search,
+    search_queries_in_request_input,
+    web_search_call_entries,
+    web_search_results_of,
 )
 from litellm.responses.streaming_iterator import (
     SEQUENCE_NUMBER_STAMPED_ON_EMISSION,
@@ -95,7 +105,7 @@ from litellm.types.llms.openai import (
     WebSearchCallInProgressEvent,
     WebSearchCallSearchingEvent,
 )
-from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation
+from litellm.types.responses.main import GenericResponseOutputItemContentAnnotation, build_web_search_call
 from litellm.types.utils import Delta as ChatCompletionDelta
 from litellm.types.utils import (
     ModelResponse,
@@ -527,10 +537,40 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
             delta.content or delta.function_call or delta.tool_calls or chunk.choices[0].finish_reason is not None
         )
 
+    def _deferred_web_search_calls(
+        self, provider_fields: object, calls: object
+    ) -> tuple[ResponseFunctionWebSearch, ...]:
+        fields: Final = as_str_mapping(provider_fields)
+        if fields is None or not requests_hosted_web_search(self.responses_api_request):
+            return ()
+        known: Final = frozenset(
+            call_id.removeprefix("ws_")
+            for item in web_search_call_entries(calls)
+            if isinstance(
+                call_id := (
+                    mapped.get("id") if (mapped := as_str_mapping(item)) is not None else attribute_or_none(item, "id")
+                ),
+                str,
+            )
+        )
+        queries: Final = search_queries_in_request_input(self.request_input)
+        return tuple(
+            build_web_search_call(
+                tool_id=tool_use_id,
+                tool_input={"query": queries[tool_use_id]} if tool_use_id in queries else {},
+                result=result,
+                tool_name="web_search",
+            )
+            for result in web_search_results_of(fields)
+            if isinstance(tool_use_id := result.get("tool_use_id"), str) and tool_use_id not in known
+        )
+
     def _reserve_web_search_indexes(self, provider_fields: object) -> None:
-        if not isinstance(provider_fields, dict):
+        fields: Final = as_str_mapping(provider_fields)
+        if fields is None:
             return
-        calls: Final = provider_fields.get("web_search_calls")
+        calls: Final = fields.get("web_search_calls")
+        deferred: Final = self._deferred_web_search_calls(fields, calls)
         items: Final = calls.values() if isinstance(calls, dict) else calls if isinstance(calls, list) else ()
         for item in items:
             try:
@@ -550,6 +590,17 @@ class LiteLLMCompletionStreamingIterator(ResponsesAPIStreamingIterator):
                         for event in self._pending_tool_events
                         if getattr(event, "output_index", None) != output_index
                     ]
+        for call in deferred:
+            self._record_deferred_web_search_call(call)
+
+    def _record_deferred_web_search_call(self, call: ResponseFunctionWebSearch) -> None:
+        call_id: Final = call.id.removeprefix("ws_")
+        if not call_id:
+            return
+        self._get_or_assign_tool_output_index(call_id)
+        if call_id not in self._web_search_calls:
+            self._arrived_web_search_call_ids = (*self._arrived_web_search_call_ids, call_id)
+        self._web_search_calls[call_id] = call
 
     def _tool_call_id(self, tool_call: object) -> str:
         index: Final = self._normalize_tool_call_index(tool_call)
